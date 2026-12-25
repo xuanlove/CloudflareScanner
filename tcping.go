@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"fmt"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,7 +20,7 @@ import (
 // tcping 单次 TCP 连接测速,返回是否成功与延迟(ms)
 func tcping(addr netip.Addr, port int, timeout time.Duration) (bool, float32) {
 	startTime := time.Now()
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(addr.String(), fmt.Sprintf("%d", port)), timeout)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(addr.String(), strconv.Itoa(port)), timeout)
 	if err != nil {
 		return false, 0
 	}
@@ -27,15 +29,15 @@ func tcping(addr netip.Addr, port int, timeout time.Duration) (bool, float32) {
 	return true, duration
 }
 
-// checkConnection 探测 failTime 次,带退避,返回成功延迟列表
-func checkConnection(addr netip.Addr, cfg Config) []float32 {
-	times := make([]float32, 0, cfg.FailTime)
-	for i := 0; i < cfg.FailTime; i++ {
+// checkConnection 探测 failCount 次,带退避,返回成功延迟列表
+func checkConnection(addr netip.Addr, failCount int, cfg Config) []float32 {
+	times := make([]float32, 0, failCount)
+	for i := 0; i < failCount; i++ {
 		ok, t := tcping(addr, cfg.TcpPort, cfg.TcpTimeout)
 		if ok {
 			times = append(times, t)
 		}
-		if i < cfg.FailTime-1 && cfg.BackoffDuration > 0 {
+		if i < failCount-1 && cfg.BackoffDuration > 0 {
 			time.Sleep(cfg.BackoffDuration)
 		}
 	}
@@ -43,22 +45,23 @@ func checkConnection(addr netip.Addr, cfg Config) []float32 {
 }
 
 // tcpingHandler 单 IP 完整测试
-// 修复原 bug:移除无效的 IP 末位递增分支,失败即放弃(采样已随机化)
 // 返回: success, pingReceived(成功次数), pingTimes(成功延迟列表)
-func tcpingHandler(addr netip.Addr, pingCount int, cfg Config, progressHandler func(e progressEvent)) (bool, int, []float32) {
-	probeTimes := checkConnection(addr, cfg)
+func tcpingHandler(addr netip.Addr, pingCount int, cfg Config, progressHandler func(delta int)) (bool, int, []float32) {
+	probeCount := cfg.FailTime
+	if probeCount > pingCount {
+		probeCount = pingCount
+	}
+	probeTimes := checkConnection(addr, probeCount, cfg)
+	progressHandler(probeCount) // 探测阶段实际尝试次数
 	if len(probeTimes) == 0 {
-		// 探测失败:补齐进度条到该 IP 应有次数,使总数对齐
-		progressHandler(NoAvailableIPFound)
 		return false, 0, nil
 	}
-	progressHandler(AvailableIPFound)
 	times := make([]float32, 0, pingCount)
 	times = append(times, probeTimes...)
-	// 补足剩余次数(pingCount - failTime)
-	for i := cfg.FailTime; i < pingCount; i++ {
+	// 补足剩余次数(pingCount - probeCount)
+	for i := probeCount; i < pingCount; i++ {
 		ok, t := tcping(addr, cfg.TcpPort, cfg.TcpTimeout)
-		progressHandler(NormalPing)
+		progressHandler(1)
 		if ok {
 			times = append(times, t)
 		}
@@ -66,18 +69,9 @@ func tcpingHandler(addr netip.Addr, pingCount int, cfg Config, progressHandler f
 	return true, len(times), times
 }
 
-// handleProgressGenerator 创建进度回调
-func handleProgressGenerator(bar *pb.ProgressBar, pingTime, failTime int) func(e progressEvent) {
-	return func(e progressEvent) {
-		switch e {
-		case NoAvailableIPFound:
-			bar.Add(pingTime)
-		case AvailableIPFound:
-			bar.Add(failTime)
-		case NormalPing:
-			bar.Increment()
-		}
-	}
+// handleProgressGenerator 创建进度回调(按实际尝试次数推进)
+func handleProgressGenerator(bar *pb.ProgressBar) func(delta int) {
+	return func(delta int) { bar.Add(delta) }
 }
 
 // runTcping 并发执行 TCPing
@@ -90,6 +84,7 @@ func (s *Scanner) runTcping(ips []netip.Addr) []CloudflareIPData {
 	var mu sync.Mutex
 	data := make([]CloudflareIPData, 0)
 	control := make(chan struct{}, s.cfg.PingRoutine)
+	ph := handleProgressGenerator(bar)
 
 	for _, ip := range ips {
 		wg.Add(1)
@@ -97,7 +92,6 @@ func (s *Scanner) runTcping(ips []netip.Addr) []CloudflareIPData {
 		go func(ip netip.Addr) {
 			defer wg.Done()
 			defer func() { <-control }()
-			ph := handleProgressGenerator(bar, s.cfg.PingTime, s.cfg.FailTime)
 			ok, recv, times := tcpingHandler(ip, s.cfg.PingTime, s.cfg, ph)
 			if !ok {
 				return
@@ -105,7 +99,7 @@ func (s *Scanner) runTcping(ips []netip.Addr) []CloudflareIPData {
 			d := CloudflareIPData{
 				IP:           ip,
 				PingCount:    s.cfg.PingTime,
-				PingReceived:  recv,
+				PingReceived: recv,
 				PingTimes:    times,
 			}
 			d.Finalize()
@@ -122,25 +116,40 @@ func (s *Scanner) runTcping(ips []netip.Addr) []CloudflareIPData {
 func GetDialContextByAddr(addr netip.Addr, port int) func(ctx context.Context, network, address string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		d := &net.Dialer{Timeout: 5 * time.Second}
-		return d.DialContext(ctx, "tcp", net.JoinHostPort(addr.String(), fmt.Sprintf("%d", port)))
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(addr.String(), strconv.Itoa(port)))
 	}
 }
 
 // DownloadSpeedHandler 下载测速,返回是否成功与下载速度(B/s)
-// 修复:增加 HTTP 总超时、TLS ServerName,避免卡死与证书校验问题
 func DownloadSpeedHandler(addr netip.Addr, cfg Config) (bool, float32) {
+	u, err := url.Parse(cfg.DownloadURL)
+	if err != nil || u.Hostname() == "" {
+		return false, 0
+	}
+	port := 443
+	if u.Scheme == "http" {
+		port = 80
+	}
+	if p := u.Port(); p != "" {
+		if v, convErr := strconv.Atoi(p); convErr == nil {
+			port = v
+		}
+	}
 	transport := &http.Transport{
-		DialContext: GetDialContextByAddr(addr, 443),
+		DialContext: GetDialContextByAddr(addr, port),
 		TLSClientConfig: &tls.Config{
-			ServerName: "speed.cloudflare.com",
+			ServerName: u.Hostname(),
 		},
 	}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   cfg.DownloadTestTime + 5*time.Second, // 总超时保护
 	}
-	url := fmt.Sprintf("%s?bytes=%d", cfg.DownloadURL, cfg.DownloadSize)
-	response, err := client.Get(url)
+	q := u.Query()
+	q.Set("bytes", strconv.FormatInt(cfg.DownloadSize, 10))
+	u.RawQuery = q.Encode()
+	response, err := client.Get(u.String())
 	if err != nil {
 		return false, 0
 	}
@@ -155,6 +164,9 @@ func DownloadSpeedHandler(addr netip.Addr, cfg Config) (bool, float32) {
 	buffer := make([]byte, 1024)
 	var contentRead int64
 	timeSlice := cfg.DownloadTestTime / 100
+	if timeSlice <= 0 {
+		timeSlice = time.Millisecond
+	}
 	var lastContentRead int64
 	timeCounter := 1
 	nextTime := timeStart.Add(timeSlice)
@@ -171,10 +183,10 @@ func DownloadSpeedHandler(addr netip.Addr, cfg Config) (bool, float32) {
 		if currentTime.After(timeEnd) {
 			break
 		}
-		n, err := response.Body.Read(buffer)
+		n, readErr := response.Body.Read(buffer)
 		contentRead += int64(n)
-		if err != nil {
-			if err == io.EOF {
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
 				e.Add(float64(contentRead-lastContentRead) / (float64(nextTime.Sub(currentTime)) / float64(timeSlice)))
 			}
 			break
@@ -184,9 +196,12 @@ func DownloadSpeedHandler(addr netip.Addr, cfg Config) (bool, float32) {
 	return true, speed
 }
 
-// runDownloads 并行下载测速,失败时自动顺延下一个候选,直到收集够 count 个成功结果或耗尽列表
-func (s *Scanner) runDownloads(data []CloudflareIPData) []CloudflareIPData {
-	bar := pb.StartNew(s.cfg.DownloadTestCount)
+// runDownloads 并行下载测速,候选池失败时自动顺延,直到收集够 count 个成功结果或耗尽候选
+func (s *Scanner) runDownloads(candidates []CloudflareIPData) []CloudflareIPData {
+	if s.cfg.MaxCandidates > 0 && len(candidates) > s.cfg.MaxCandidates {
+		candidates = candidates[:s.cfg.MaxCandidates]
+	}
+	bar := pb.StartNew(len(candidates))
 	defer bar.Finish()
 
 	var mu sync.Mutex
@@ -194,7 +209,7 @@ func (s *Scanner) runDownloads(data []CloudflareIPData) []CloudflareIPData {
 	sem := make(chan struct{}, s.cfg.DownloadRoutine)
 	out := make([]CloudflareIPData, 0, s.cfg.DownloadTestCount)
 
-	for i := 0; i < len(data); i++ {
+	for i := 0; i < len(candidates); i++ {
 		mu.Lock()
 		done := len(out) >= s.cfg.DownloadTestCount
 		mu.Unlock()
@@ -206,15 +221,21 @@ func (s *Scanner) runDownloads(data []CloudflareIPData) []CloudflareIPData {
 		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			ip := data[idx].IP
-			ok, speed := DownloadSpeedHandler(ip, s.cfg)
+			mu.Lock()
+			full := len(out) >= s.cfg.DownloadTestCount
+			mu.Unlock()
+			if full {
+				bar.Add(1)
+				return
+			}
+			ok, speed := DownloadSpeedHandler(candidates[idx].IP, s.cfg)
 			bar.Add(1)
 			if !ok || speed <= 0 {
 				return
 			}
 			mu.Lock()
 			if len(out) < s.cfg.DownloadTestCount {
-				d := data[idx]
+				d := candidates[idx]
 				d.DownloadSpeed = speed
 				out = append(out, d)
 			}
