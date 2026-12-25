@@ -19,6 +19,7 @@ type Config struct {
 	DownloadTestCount int           // 参与下载测速的节点数
 	DownloadTestTime  time.Duration // 单节点下载测速时长
 	DownloadRoutine   int           // 下载测速并发数
+	MaxCandidates     int           // 下载测速候选上限(0=不限制)
 	DownloadURL       string        // 测速 URL(不含 query)
 	DownloadSize      int64         // 测速下载字节数
 	IPv4File          string        // IPv4 CIDR 文件
@@ -53,6 +54,43 @@ func DefaultConfig() Config {
 		FailTime:          4,
 		BackoffDuration:   200 * time.Millisecond,
 		SortKey:           "score",
+	}
+}
+
+// normalize 钳制非法参数,避免死锁与越界
+func (c *Config) normalize() {
+	if c.PingRoutine <= 0 {
+		c.PingRoutine = 1
+	}
+	if c.DownloadRoutine <= 0 {
+		c.DownloadRoutine = 1
+	}
+	if c.PingTime <= 0 {
+		c.PingTime = 1
+	}
+	if c.FailTime <= 0 {
+		c.FailTime = 1
+	}
+	if c.FailTime > c.PingTime {
+		c.FailTime = c.PingTime
+	}
+	if c.DownloadTestCount <= 0 {
+		c.DownloadTestCount = 1
+	}
+	if c.MaxCandidates < 0 {
+		c.MaxCandidates = 0
+	}
+	if c.MaxIPsPerRange <= 0 {
+		c.MaxIPsPerRange = 256
+	}
+	if c.DownloadTestTime < 100*time.Millisecond {
+		c.DownloadTestTime = 100 * time.Millisecond
+	}
+	if c.TcpTimeout <= 0 {
+		c.TcpTimeout = time.Second
+	}
+	if c.TcpPort <= 0 || c.TcpPort > 65535 {
+		c.TcpPort = 443
 	}
 }
 
@@ -136,15 +174,6 @@ func (cfs CloudflareIPDataSet) SortByScore() {
 	})
 }
 
-// progressEvent 进度事件
-type progressEvent int
-
-const (
-	NoAvailableIPFound progressEvent = iota
-	AvailableIPFound
-	NormalPing
-)
-
 // ExportCsv 导出 CSV
 func ExportCsv(filePath string, data []CloudflareIPData) error {
 	fp, err := os.Create(filePath)
@@ -153,7 +182,6 @@ func ExportCsv(filePath string, data []CloudflareIPData) error {
 	}
 	defer fp.Close()
 	w := csv.NewWriter(fp)
-	defer w.Flush()
 	_ = w.Write([]string{"IP Address", "Ping Count", "Ping Received", "Recv Rate", "Avg Ping(ms)", "Med Ping(ms)", "Download Speed(MB/s)"})
 	for _, d := range data {
 		_ = w.Write([]string{
@@ -166,6 +194,7 @@ func ExportCsv(filePath string, data []CloudflareIPData) error {
 			strconv.FormatFloat(float64(d.DownloadSpeedMBps()), 'f', 4, 32),
 		})
 	}
+	w.Flush()
 	return w.Error()
 }
 

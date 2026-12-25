@@ -15,9 +15,10 @@ func parseFlags() Config {
 	flag.IntVar(&cfg.DownloadTestCount, "download", cfg.DownloadTestCount, "参与下载测速的节点数")
 	flag.DurationVar(&cfg.DownloadTestTime, "time", cfg.DownloadTestTime, "单节点下载测速时长")
 	flag.IntVar(&cfg.DownloadRoutine, "download-routines", cfg.DownloadRoutine, "下载测速并发数")
+	flag.IntVar(&cfg.MaxCandidates, "max-candidates", cfg.MaxCandidates, "下载测速候选上限(0=不限制)")
 	flag.StringVar(&cfg.IPv4File, "ipv4", cfg.IPv4File, "IPv4 CIDR 文件")
 	flag.StringVar(&cfg.IPv6File, "ipv6", cfg.IPv6File, "IPv6 CIDR 文件(不存在则跳过)")
-	flag.IntVar(&cfg.MaxIPsPerRange, "max-per-range", cfg.MaxIPsPerRange, "每个 CIDR 段最大采样 IP 数(0=不限制)")
+	flag.IntVar(&cfg.MaxIPsPerRange, "max-per-range", cfg.MaxIPsPerRange, "每个 CIDR 段最大采样 IP 数(0=默认 256)")
 	flag.StringVar(&cfg.OutputPrefix, "out", cfg.OutputPrefix, "输出文件前缀(无扩展名)")
 	flag.StringVar(&cfg.DownloadURL, "url", cfg.DownloadURL, "测速 URL(不含 query)")
 	flag.Int64Var(&cfg.DownloadSize, "size", cfg.DownloadSize, "测速下载字节数")
@@ -45,6 +46,7 @@ func splitAndTrim(s string) []string {
 
 func main() {
 	cfg := parseFlags()
+	cfg.normalize()
 	scanner := NewScanner(cfg)
 
 	ips, err := scanner.loadAllIPs()
@@ -66,15 +68,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 按接收率/中位延迟排序,选 TopN 进入下载测速
+	// 按接收率/中位延迟排序;完整候选池交给下载测速,失败自动顺延
 	CloudflareIPDataSet(data).SortByPing()
-	if len(data) > cfg.DownloadTestCount {
-		data = data[:cfg.DownloadTestCount]
-	}
-
-	fmt.Printf("开始下载测速(节点数=%d, 单节点时长=%s, 并发=%d)\n",
-		len(data), cfg.DownloadTestTime, cfg.DownloadRoutine)
+	fmt.Printf("开始下载测速(候选=%d, 目标=%d, 单节点时长=%s, 并发=%d)\n",
+		len(data), cfg.DownloadTestCount, cfg.DownloadTestTime, cfg.DownloadRoutine)
 	data = scanner.runDownloads(data)
+	if len(data) == 0 {
+		fmt.Fprintln(os.Stderr, "下载测速全部失败,无结果")
+		os.Exit(1)
+	}
 	fmt.Printf("下载测速完成,成功 %d 个\n", len(data))
 
 	// 测速后按指定键重排(默认综合评分)
@@ -82,7 +84,7 @@ func main() {
 	case "speed":
 		CloudflareIPDataSet(data).SortBySpeed()
 	case "ping":
-		// 保持 ping 排序
+		CloudflareIPDataSet(data).SortByPing()
 	default:
 		CloudflareIPDataSet(data).SortByScore()
 	}

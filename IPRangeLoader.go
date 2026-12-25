@@ -28,7 +28,8 @@ func loadIPsFromFile(path string, maxPerRange int, rng *rand.Rand) ([]netip.Addr
 		}
 		prefix, err := netip.ParsePrefix(line)
 		if err != nil {
-			return nil, fmt.Errorf("parse %q: %w", line, err)
+			fmt.Fprintf(os.Stderr, "警告: 跳过无效 CIDR %q: %v\n", line, err)
+			continue
 		}
 		result = append(result, expandPrefix(prefix, maxPerRange, rng)...)
 	}
@@ -48,7 +49,29 @@ func (s *Scanner) loadAllIPs() ([]netip.Addr, error) {
 		}
 		ips = append(ips, v6...)
 	}
-	return ips, nil
+	return dedupeAddrs(ips), nil
+}
+
+// dedupeAddrs 去除重复 IP(重叠 CIDR 段可能产生重复)
+func dedupeAddrs(ips []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, len(ips))
+	out := ips[:0]
+	for _, a := range ips {
+		if _, ok := seen[a]; ok {
+			continue
+		}
+		seen[a] = struct{}{}
+		out = append(out, a)
+	}
+	return out
+}
+
+// hostBitsOf 返回 prefix 的主机位位数
+func hostBitsOf(prefix netip.Prefix) int {
+	if prefix.Addr().Is4() {
+		return 32 - prefix.Bits()
+	}
+	return 128 - prefix.Bits()
 }
 
 // expandPrefix 展开 CIDR 为 IP 列表;总 IP 数超过 max 时随机采样
@@ -57,10 +80,7 @@ func expandPrefix(prefix netip.Prefix, max int, rng *rand.Rand) []netip.Addr {
 		max = 256
 	}
 	is4 := prefix.Addr().Is4()
-	hostBits := 32 - prefix.Bits()
-	if !is4 {
-		hostBits = 128 - prefix.Bits()
-	}
+	hostBits := hostBitsOf(prefix)
 	total := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
 
 	// 总数 ≤ max,全展开
@@ -82,11 +102,7 @@ func expandPrefix(prefix netip.Prefix, max int, rng *rand.Rand) []netip.Addr {
 func samplePrefix(prefix netip.Prefix, max int, rng *rand.Rand, is4 bool) []netip.Addr {
 	base := prefix.Masked().Addr()
 	baseBig := addrToBigInt(base)
-	hostBits := 32 - prefix.Bits()
-	if !is4 {
-		hostBits = 128 - prefix.Bits()
-	}
-	rangeSize := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
+	rangeSize := new(big.Int).Lsh(big.NewInt(1), uint(hostBitsOf(prefix)))
 
 	out := make([]netip.Addr, 0, max)
 	seen := make(map[string]struct{}, max)
